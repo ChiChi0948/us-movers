@@ -61,7 +61,9 @@ jobs:
             echo "遠端在這段期間有新提交（例如另一次執行或你在網頁上改了檔案），合併後重試 $i/3"
             rm -rf /tmp/ours && mkdir -p /tmp/ours
             cp data/movers_history.csv data/last_run.json /tmp/ours/
-            cp data/profiles.csv /tmp/ours/ 2>/dev/null || true
+            for f in profiles.csv universe.csv universe_status.json; do
+              cp "data/$f" /tmp/ours/ 2>/dev/null || true
+            done
             git fetch origin main
             git reset --hard origin/main
             python us_movers.py --merge-from /tmp/ours
@@ -82,3 +84,20 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+  health:                        # 資料有問題就讓這個工作失敗，GitHub 會寄信通知；不影響網站部署
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main              # 檢查 build 剛存回去的最新資料
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: 健康檢查
+        env:
+          MOVERS_ARGS: ${{ vars.MOVERS_ARGS }}
+        run: python us_movers.py $MOVERS_ARGS --health
