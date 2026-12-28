@@ -4,7 +4,7 @@
 us_movers.py — 美股每日重大個股漲跌幅捕捉器（全部使用免費公開資料源）
 
 資料來源
-  股票池 / 股數   Nasdaq.com 公開篩選器（失敗時改用 SEC 上市公司清單，再失敗沿用上一版）
+  股票池 / 股數   Nasdaq.com 公開篩選器（失敗時改用 SEC 上市公司清單，再失敗沿用上一版；完全沒有可用的才用 Wikipedia）
   股價 / 成交量   Yahoo Finance（yfinance）
   財報日          Yahoo Finance（yfinance）
   新聞事件        Google News RSS（支援日期區間，所以能回溯歷史）
@@ -39,6 +39,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -250,17 +251,38 @@ def fetch_sec_universe(prev, yahoo_limit=150) -> pd.DataFrame:
     return new if not len(old) else old if not len(new) else pd.concat([old, new], ignore_index=True)
 
 
+def fetch_wikipedia_universe() -> pd.DataFrame:
+    """最後手段：S&P 500 + Nasdaq-100。沒有股數，分不出中型股，所以不寫入快取，健康檢查也會報錯。"""
+    rows = []
+    for url, col in [("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
+                     ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker")]:
+        r = requests.get(url, headers=UA, timeout=60)
+        r.raise_for_status()
+        for t in pd.read_html(StringIO(r.text)):
+            if col in t.columns:
+                name_col = "Security" if "Security" in t.columns else "Company"
+                sec_col = next((c for c in t.columns if "Sector" in str(c)), None)
+                for _, x in t.iterrows():
+                    rows.append({"ticker": str(x[col]).replace(".", "-"), "name": x[name_col],
+                                 "sector": x[sec_col] if sec_col else "", "industry": "",
+                                 "shares": np.nan, "mcap_now": np.nan})
+                break
+    if not rows:
+        raise ValueError("Wikipedia 沒有可用的名單")
+    return pd.DataFrame(rows, columns=UNIV_COLS).drop_duplicates("ticker")
+
+
 def write_universe_status(data_dir: Path, u, used: str, errors: dict):
     d = universe_date(u)
     (data_dir / "universe_status.json").write_text(json.dumps({
         "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "used": used,  # cache＝7 天內更新過；nasdaq、sec＝這次更新成功；previous＝都失敗，沿用上一版
+        "used": used,  # cache＝7 天內更新過；nasdaq、sec＝這次更新成功；previous＝都失敗，沿用上一版；wikipedia＝最後手段；none＝全部失敗
         "asof": None if pd.isna(d) else f"{d:%Y-%m-%d}", "rows": 0 if u is None else len(u),
         "with_shares": n_shares(u), "errors": errors}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
 def load_universe(data_dir: Path, refresh: bool) -> pd.DataFrame:
-    """三層來源：Nasdaq → SEC → 上一版。沒過品質門檻的不採用，也不覆蓋舊檔。"""
+    """三層來源：Nasdaq → SEC → 上一版；全部失敗才用 Wikipedia。沒過品質門檻的不採用，也不覆蓋舊檔。"""
     data_dir.mkdir(parents=True, exist_ok=True)
     cache = data_dir / "universe.csv"
     prev = None
@@ -295,9 +317,17 @@ def load_universe(data_dir: Path, refresh: bool) -> pd.DataFrame:
         write_universe_status(data_dir, out, key, errors)
         log(f"股票池：{name} {len(out)} 檔，{n_shares(out)} 檔有股數")
         return out
-    write_universe_status(data_dir, prev, "previous", errors)
     if prev is None:
-        sys.exit("Nasdaq 與 SEC 都抓不到合格的股票池，也沒有上一版可用；這次不更新網站")
+        try:
+            out = fetch_wikipedia_universe()
+        except Exception as e:
+            errors["wikipedia"] = str(e)[:200]
+            write_universe_status(data_dir, None, "none", errors)
+            sys.exit("所有來源都抓不到股票池；這次不更新網站")
+        write_universe_status(data_dir, out, "wikipedia", errors)
+        log(f"⚠ 沒有任何合格的股票池，暫用 Wikipedia {len(out)} 檔（沒有股數，不會有中型股；不寫入快取）")
+        return out
+    write_universe_status(data_dir, prev, "previous", errors)
     log(f"⚠ 沿用上一版股票池（{prev['asof'].iloc[0] if 'asof' in prev.columns else '日期不明'}，{len(prev)} 檔）")
     return prev
 
