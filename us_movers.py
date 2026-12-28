@@ -108,19 +108,32 @@ def short_name(n: str) -> str:
 
 def load_universe(data_dir: Path, refresh: bool) -> pd.DataFrame:
     cache = data_dir / "universe.csv"
-    if cache.exists() and not refresh:
+    stale = None  # 有股數的舊快取；Nasdaq 抓不到時沿用，避免中型股榜與市值消失
+    if cache.exists():
         u = pd.read_csv(cache)
+        if "shares" in u.columns and u["shares"].notna().any():
+            stale = u
+    if stale is not None and not refresh:
+        u = stale
         # 用檔案內記錄的日期判斷新舊（GitHub/GitLab 每次 checkout 都會重設檔案時間）
         asof = pd.to_datetime(u["asof"].iloc[0], errors="coerce") if "asof" in u.columns and len(u) else pd.NaT
-        if pd.notna(asof) and (pd.Timestamp.now("UTC").tz_localize(None) - asof).days < 7 and u["shares"].notna().any():
+        if pd.notna(asof) and (pd.Timestamp.now("UTC").tz_localize(None) - asof).days < 7:
             return u
 
     try:
-        r = requests.get("https://api.nasdaq.com/api/screener/stocks",
-                         params={"tableonly": "true", "limit": "25000", "download": "true"},
-                         headers=UA, timeout=60)
-        r.raise_for_status()
-        df = pd.DataFrame(r.json()["data"]["rows"])
+        for attempt in range(3):
+            try:
+                r = requests.get("https://api.nasdaq.com/api/screener/stocks",
+                                 params={"tableonly": "true", "limit": "25000", "download": "true"},
+                                 headers=UA, timeout=60)
+                r.raise_for_status()
+                df = pd.DataFrame(r.json()["data"]["rows"])
+                break
+            except Exception as e:
+                if attempt == 2:
+                    raise
+                log(f"  Nasdaq 篩選器失敗，重試 {attempt + 1}/2：{str(e)[:120]}")
+                time.sleep(15 * (attempt + 1))
         df = df[df["symbol"].str.fullmatch(r"[A-Z]{1,5}(/[A-Z])?", na=False)].copy()
         df["ticker"] = df["symbol"].str.replace("/", "-", regex=False)
         mcap = pd.to_numeric(df["marketCap"], errors="coerce")
@@ -129,8 +142,13 @@ def load_universe(data_dir: Path, refresh: bool) -> pd.DataFrame:
         df["mcap_now"] = mcap / 1e6
         df["name"] = df["name"].map(clean_name)
         out = df[["ticker", "name", "sector", "industry", "shares", "mcap_now"]]
+        if out["shares"].notna().sum() < 1000:
+            raise ValueError(f"回傳資料不完整，只有 {int(out['shares'].notna().sum())} 檔有市值")
         log(f"股票池：Nasdaq 篩選器 {len(out)} 檔")
     except Exception as e:
+        if stale is not None:  # 不改寫快取，日期維持舊的，下次執行會再嘗試更新
+            log(f"⚠ Nasdaq 篩選器失敗（{e}），沿用 {stale['asof'].iloc[0] if 'asof' in stale.columns else '先前'} 的股票池")
+            return stale
         log(f"Nasdaq 篩選器失敗（{e}），改用 Wikipedia S&P 500 + Nasdaq-100")
         rows = []
         for url, col in [("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
