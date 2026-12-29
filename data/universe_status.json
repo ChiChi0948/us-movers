@@ -1,0 +1,10 @@
+{
+ "checked_at": "2026-12-29T00:10:28Z",
+ "used": "sec",
+ "asof": "2026-12-29",
+ "rows": 6996,
+ "with_shares": 5816,
+ "errors": {
+  "nasdaq": "HTTPSConnectionPool(host='api.nasdaq.com', port=443): Read timed out. (read timeout=60)"
+ }
+}
