@@ -142,6 +142,29 @@ def universe_problem(u, prev=None) -> str:
     return ""
 
 
+_NON_COMMON = re.compile(
+    r"\bET[FN]s?\b|\biShares\b|\bSPDR\b|\bProShares\b|\bGrayscale\b"                      # ETF、ETN
+    r"|\bPreferred (Stock|Shares?|Units?|Securities)\b|\bPreference Shares?\b"               # 特別股
+    r"|\d ?%|\b(Notes?|Debentures?|Bonds?)\b.*\bdue\b"                                     # 公司債
+    r"|\bWarrants?\b|\bRights\b|\b(Tangible )?Equity Units?\b|\bCorporate Units?\b", re.I)  # 權證、權利、混合單位
+_ADR_PREF = re.compile(r"\b(ADRs?|ADSs?|each represent\w*)\b", re.I)
+
+
+def drop_non_common(u: pd.DataFrame) -> pd.DataFrame:
+    """排除 ETF、特別股、公司債、權證等，只留普通股（含 ADR 與合夥單位）。只影響排行，不改 universe.csv。"""
+    t, n = u["ticker"].astype(str), u["name"].fillna("").astype(str)
+    bad = n.str.contains(_NON_COMMON.pattern.replace("(", "(?:"), flags=re.I) & ~(
+        n.str.contains(_ADR_PREF.pattern.replace("(", "(?:"), flags=re.I) & ~n.str.contains("%"))
+    bad |= t.str.endswith("-P")  # SEC 清單的特別股寫法
+    # Nasdaq 五碼代號的第五碼 L～P 是特別股或債券；名稱沒寫清楚時，用「四碼母公司同名」判斷。GOOGL 是普通股
+    base = dict(zip(t, n))
+    bad |= pd.Series([len(x) == 5 and x[4] in "LMNOP" and x != "GOOGL" and bool(y) and base.get(x[:4], "").startswith(y)
+                      for x, y in zip(t, n)], index=u.index)
+    if bad.any():
+        log(f"排除 ETF、特別股、公司債、權證等 {int(bad.sum())} 檔")
+    return u[~bad]
+
+
 def universe_date(u):
     if u is None or "asof" not in u.columns or not len(u):
         return pd.NaT
@@ -345,6 +368,11 @@ def health(args):
                 n = int(((h["group"] == g) & (h["side"] == side)).sum())
                 if n < GROUP_MIN:
                     bad.append(f"{day} {g}{label}幅榜只有 {n} 檔（至少要 {GROUP_MIN}）")
+        have = set(hist["date"])
+        lost = [f"{d:%Y-%m-%d}" for d in trading_days(pd.Timestamp(day) - timedelta(days=10), day)
+                if f"{d:%Y-%m-%d}" not in have]
+        if lost:
+            bad.append(f"歷史資料缺少交易日：{'、'.join(lost)}（臨時休市可忽略）")
     else:
         bad.append("沒有歷史資料")
     try:
@@ -482,6 +510,84 @@ def download_prices(tickers, start, end, chunk=100):
     if (~keep).any():
         log(f"略過資料不完整的日期：{', '.join(f'{d:%Y-%m-%d}({c})' for d, c in cnt[~keep].tail(5).items())}")
     return adj[keep], close[keep], vol[keep]
+
+
+# ─────────────────────────── 交易日檢查 ───────────────────────────
+def nyse_holidays(year: int) -> set:
+    """紐約證交所固定休市日（不含臨時休市，例如國殤日）"""
+    D, off = pd.Timestamp, timedelta
+    def nth(month, weekday, n):  # 某月第 n 個星期幾（0=週一）
+        d = D(year, month, 1)
+        return d + off(days=(weekday - d.weekday()) % 7 + 7 * (n - 1))
+    def observed(d):
+        return d - off(days=1) if d.weekday() == 5 else d + off(days=1) if d.weekday() == 6 else d
+    a, b, c = year % 19, year // 100, year % 100  # 復活節
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    k = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    m = (a + 11 * h + 22 * k) // 451
+    easter = D(year, (h + k - 7 * m + 114) // 31, (h + k - 7 * m + 114) % 31 + 1)
+    last_may = D(year, 5, 31)
+    out = {nth(1, 0, 3), nth(2, 0, 3), easter - off(days=2), last_may - off(days=last_may.weekday()),
+           observed(D(year, 7, 4)), nth(9, 0, 1), nth(11, 3, 4), observed(D(year, 12, 25))}
+    if D(year, 1, 1).weekday() != 5:  # 元旦在週六時，前一天照常開市
+        out.add(observed(D(year, 1, 1)))
+    if year >= 2022:
+        out.add(observed(D(year, 6, 19)))
+    return out
+
+
+def trading_days(a, b) -> list:
+    """a 到 b（含）之間應該開市的日子"""
+    days = pd.bdate_range(a, b)
+    off = set().union(*(nyse_holidays(y) for y in {d.year for d in days})) if len(days) else set()
+    return [d for d in days if d not in off]
+
+
+def refill_prices(adj, close, vol, missing):
+    """Yahoo 有時整天漏給股價。用較短的區間重抓，把漏掉的那幾天補進來。"""
+    names, got = list(adj.columns), []
+    lo, hi = min(missing) - timedelta(days=4), max(missing) + timedelta(days=4)
+    for i in range(0, len(names), 100):
+        part = names[i:i + 100]
+        try:
+            df = _yf_download(part, lo, hi)
+        except Exception as e:
+            log(f"  補抓漏掉的交易日失敗：{str(e)[:120]}")
+            df = None
+        if df is not None:
+            ix = pd.to_datetime(df.index)
+            got.append(df.set_axis(ix.tz_localize(None) if ix.tz is not None else ix))
+        time.sleep(1.5)
+    if not got:
+        return adj, close, vol
+    new = pd.concat(got, axis=1)
+    ok = [d for d in missing if d in new.index and "Adj Close" in new.columns.get_level_values(0)
+          and new.loc[d, "Adj Close"].notna().sum() >= 0.9 * len(names)]
+    log(f"  補回 {len(ok)}/{len(missing)} 個交易日：{', '.join(f'{d:%Y-%m-%d}' for d in ok) or '無'}")
+    if not ok:
+        return adj, close, vol
+    out = []
+    for old, field in ((adj, "Adj Close"), (close, "Close"), (vol, "Volume")):
+        out.append(old.combine_first(new.loc[ok, field].reindex(columns=names)).reindex(columns=names).sort_index())
+    return tuple(out)
+
+
+def day_problem(d, adj, args) -> str:
+    """這一天能不能算日報酬；可以就回傳空字串。前一個交易日缺資料時，算出來會是兩天的漲跌，所以不能發布。"""
+    i = adj.index.get_loc(d)
+    if i < 1:
+        return "沒有前一個交易日"
+    prev = adj.index[i - 1]
+    lost = [x for x in trading_days(prev + timedelta(days=1), d - timedelta(days=1))]
+    if lost and not args.allow_gap:
+        return f"缺 {'、'.join(f'{x:%Y-%m-%d}' for x in lost)} 的股價，算出來會是多天合計的漲跌"
+    for x in (prev, d):
+        if BENCH not in adj.columns or pd.isna(adj.loc[x].get(BENCH)):
+            return f"{x:%Y-%m-%d} 缺 SPY 報價"
+    a, b = int(adj.loc[prev].notna().sum()), int(adj.loc[d].notna().sum())
+    if min(a, b) < args.min_coverage * max(a, b):
+        return f"{prev:%Y-%m-%d} 有 {a} 檔、{d:%Y-%m-%d} 有 {b} 檔報價，缺太多"
+    return ""
 
 
 # ─────────────────────────── 計算 ───────────────────────────
@@ -1268,6 +1374,7 @@ def main():
     ap.add_argument("--site-dir", default="site", help="網站版輸出資料夾（部署到 GitHub/GitLab Pages）")
     ap.add_argument("--merge-from", default="", help="（CI 用）把這次執行的結果合併進遠端最新的歷史資料，避免推送衝突")
     ap.add_argument("--rebuild", action="store_true", help="不抓資料，只用現有歷史重建網站與 dashboard")
+    ap.add_argument("--allow-gap", action="store_true", help="前一個交易日沒有股價也照算（只用在臨時休市，例如國殤日）")
     ap.add_argument("--health", action="store_true", help="（CI 用）檢查最新資料與股票池，有問題就以失敗結束")
     args = ap.parse_args()
     args.group_list = []
@@ -1307,7 +1414,7 @@ def main():
     else:
         start = end = None
 
-    univ = load_universe(data_dir, args.refresh_universe)
+    univ = drop_non_common(load_universe(data_dir, args.refresh_universe))
     cand = univ
     if univ["mcap_now"].notna().any():  # 先粗篩，保留現在市值在門檻 1/3 以上者（回溯時當年可能更大）
         cand = univ[(univ["mcap_now"] >= min_mcap / 3) | (univ["mcap_now"].isna() & (univ["shares"] > 0))]
@@ -1316,6 +1423,12 @@ def main():
     dl_end = (end if end is not None else today) + timedelta(days=1)
     log(f"下載 {len(tickers)} 檔股價 {dl_start:%Y-%m-%d} ~ {dl_end:%Y-%m-%d}")
     adj, close, vol = download_prices(tickers, dl_start, dl_end)
+    # 近期有交易日整天不見時（Yahoo 漏資料），先補抓
+    lo = (start if start is not None else adj.index[-1]) - timedelta(days=14)
+    lost = [d for d in trading_days(lo, adj.index[-1]) if d not in adj.index]
+    if lost:
+        log(f"⚠ Yahoo 漏了 {', '.join(f'{d:%Y-%m-%d}' for d in lost)} 的股價，重新補抓")
+        adj, close, vol = refill_prices(adj, close, vol, lost)
     idx = adj.index
 
     if start is None:
@@ -1352,6 +1465,15 @@ def main():
         sys.exit("SPY 報價缺漏，無法計算相對報酬；這次不更新網站，請稍後重跑")
     if ratio < args.min_coverage:
         sys.exit(f"報價完整度只有 {ratio:.0%}（低於 {args.min_coverage:.0%}），可能被 Yahoo 限流；這次不更新網站，請稍後重跑")
+
+    # 前一個交易日缺資料的日子不發布；其他日子照常更新，之後重跑會自動補上
+    problems = {d: day_problem(d, adj, args) for d in days}
+    for d, why in problems.items():
+        if why:
+            log(f"⚠ 不更新 {d:%Y-%m-%d}：{why}")
+    if problems[days[-1]]:
+        sys.exit(f"最新一天 {days[-1]:%Y-%m-%d} 無法正確計算；這次不更新網站，請稍後重跑")
+    days = [d for d in days if not problems[d]]
 
     hist = load_history(hist_path)
     old_events, old_cats = {}, {}
