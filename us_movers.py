@@ -4,7 +4,7 @@
 us_movers.py — 美股每日重大個股漲跌幅捕捉器（全部使用免費公開資料源）
 
 資料來源
-  股票池 / 股數   Nasdaq.com 公開篩選器（失敗時改用 Wikipedia 的 S&P 500 + Nasdaq-100 名單）
+  股票池 / 股數   Nasdaq.com 公開篩選器（失敗時改用 SEC 上市公司清單，再失敗沿用上一版；完全沒有可用的才用 Wikipedia）
   股價 / 成交量   Yahoo Finance（yfinance）
   財報日          Yahoo Finance（yfinance）
   新聞事件        Google News RSS（支援日期區間，所以能回溯歷史）
@@ -106,53 +106,263 @@ def short_name(n: str) -> str:
     return s.strip(" ,.") or n
 
 
-def load_universe(data_dir: Path, refresh: bool) -> pd.DataFrame:
-    cache = data_dir / "universe.csv"
-    if cache.exists() and not refresh:
-        u = pd.read_csv(cache)
-        # 用檔案內記錄的日期判斷新舊（GitHub/GitLab 每次 checkout 都會重設檔案時間）
-        asof = pd.to_datetime(u["asof"].iloc[0], errors="coerce") if "asof" in u.columns and len(u) else pd.NaT
-        if pd.notna(asof) and (pd.Timestamp.now("UTC").tz_localize(None) - asof).days < 7 and u["shares"].notna().any():
-            return u
+UNIV_COLS = ["ticker", "name", "sector", "industry", "shares", "mcap_now"]
+UNIV_MIN = 3000          # 新股票池至少要有的檔數，有股數的也至少要這麼多（正常有股數的約 5,750 檔）
+UNIV_MAX_DROP = 0.30     # 有股數的檔數最多可以比上一版少多少
+UNIV_FRESH_DAYS = 7      # 幾天內更新過就直接用快取
+UNIV_STALE_DAYS = 21     # 超過幾天沒更新成功，健康檢查就失敗
+GROUP_MIN = 5            # 最新一天每組漲、跌各至少要有幾檔
+_FUND = re.compile(r"\b(?:ETF|ETN|Funds?|SPDR|iShares|ProShares|Grayscale|Bitcoin|Ether(?:eum)?|"
+                   r"(?:Gold|Silver|Platinum|Palladium|Oil|Commodity|Currency) (?:Mini)?(?:Shares )?Trust)\b", re.I)
 
-    try:
+
+def read_universe(path) -> pd.DataFrame:
+    """代號 NA、NAN 是真的股票，不能被當成空值"""
+    return pd.read_csv(path, keep_default_na=False, na_values=[""])
+
+
+def n_shares(u) -> int:
+    """有股數（大於 0）的檔數"""
+    if u is None or "shares" not in u.columns:
+        return 0
+    return int((pd.to_numeric(u["shares"], errors="coerce") > 0).sum())
+
+
+def universe_problem(u, prev=None) -> str:
+    """股票池品質門檻；合格回傳空字串，不合格回傳原因。"""
+    if u is None or not len(u):
+        return "沒有資料"
+    n = n_shares(u)
+    if len(u) < UNIV_MIN:
+        return f"只有 {len(u)} 檔（至少要 {UNIV_MIN}）"
+    if n < UNIV_MIN:
+        return f"只有 {n} 檔有股數（至少要 {UNIV_MIN}）"
+    if prev is not None and n < n_shares(prev) * (1 - UNIV_MAX_DROP):
+        return f"有股數的 {n} 檔，比上一版 {n_shares(prev)} 檔少超過 {UNIV_MAX_DROP:.0%}"
+    return ""
+
+
+def universe_date(u):
+    if u is None or "asof" not in u.columns or not len(u):
+        return pd.NaT
+    return pd.to_datetime(u["asof"].iloc[0], errors="coerce")
+
+
+def universe_age(u):
+    """距離上次更新成功幾天；不知道就回傳 None"""
+    d = universe_date(u)
+    return None if pd.isna(d) else (pd.Timestamp.now("UTC").tz_localize(None) - d).days
+
+
+def _retry(name, fn, tries=3):
+    for k in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            if k == tries - 1:
+                raise
+            log(f"  {name} 失敗，重試 {k + 1}/{tries - 1}：{str(e)[:120]}")
+            time.sleep(15 * (k + 1))
+
+
+def fetch_nasdaq_universe() -> pd.DataFrame:
+    def get():
         r = requests.get("https://api.nasdaq.com/api/screener/stocks",
                          params={"tableonly": "true", "limit": "25000", "download": "true"},
                          headers=UA, timeout=60)
         r.raise_for_status()
-        df = pd.DataFrame(r.json()["data"]["rows"])
-        df = df[df["symbol"].str.fullmatch(r"[A-Z]{1,5}(/[A-Z])?", na=False)].copy()
-        df["ticker"] = df["symbol"].str.replace("/", "-", regex=False)
-        mcap = pd.to_numeric(df["marketCap"], errors="coerce")
-        price = pd.to_numeric(df["lastsale"].astype(str).str.replace(r"[$,]", "", regex=True), errors="coerce")
-        df["shares"] = mcap / price
-        df["mcap_now"] = mcap / 1e6
-        df["name"] = df["name"].map(clean_name)
-        out = df[["ticker", "name", "sector", "industry", "shares", "mcap_now"]]
-        log(f"股票池：Nasdaq 篩選器 {len(out)} 檔")
-    except Exception as e:
-        log(f"Nasdaq 篩選器失敗（{e}），改用 Wikipedia S&P 500 + Nasdaq-100")
-        rows = []
-        for url, col in [("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
-                         ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker")]:
-            html = requests.get(url, headers=UA, timeout=60).text
-            for t in pd.read_html(StringIO(html)):
-                if col in t.columns:
-                    name_col = "Security" if "Security" in t.columns else "Company"
-                    sec_col = next((c for c in t.columns if "Sector" in str(c)), None)
-                    for _, x in t.iterrows():
-                        rows.append({"ticker": str(x[col]).replace(".", "-"), "name": x[name_col],
-                                     "sector": x[sec_col] if sec_col else ""})
-                    break
-        out = pd.DataFrame(rows).drop_duplicates("ticker")
-        out["industry"] = ""
-        out["shares"] = np.nan  # 沒有股數時無法估歷史市值，市值門檻會略過
-        out["mcap_now"] = np.nan
-    data_dir.mkdir(parents=True, exist_ok=True)
-    out = out.copy()
-    out["asof"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    out.to_csv(cache, index=False)
+        return pd.DataFrame(r.json()["data"]["rows"])
+    df = _retry("Nasdaq 篩選器", get)
+    df = df[df["symbol"].str.fullmatch(r"[A-Z]{1,5}(/[A-Z])?", na=False)].copy()
+    df["ticker"] = df["symbol"].str.replace("/", "-", regex=False)
+    mcap = pd.to_numeric(df["marketCap"], errors="coerce")
+    price = pd.to_numeric(df["lastsale"].astype(str).str.replace(r"[$,]", "", regex=True), errors="coerce")
+    df["shares"] = mcap / price
+    df["mcap_now"] = mcap / 1e6
+    df["name"] = df["name"].map(clean_name)
+    return df[UNIV_COLS]
+
+
+def sec_shares() -> dict:
+    """{CIK: 股數}，取自 SEC 財報封面。只收美國公司：外國公司申報的是普通股，不是 ADR，拿來算市值會差好幾倍。"""
+    out = {}
+    q = pd.Timestamp.now("UTC").tz_localize(None).to_period("Q")
+    for k in range(4, -1, -1):  # 由舊到新，新的蓋掉舊的
+        p = q - k
+        try:
+            r = requests.get("https://data.sec.gov/api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/"
+                             f"CY{p.year}Q{p.quarter}I.json", headers=SEC_UA, timeout=60)
+            r.raise_for_status()
+            for x in r.json()["data"]:
+                if str(x.get("loc") or "").startswith("US-") and float(x.get("val") or 0) > 0:
+                    out[int(x["cik"])] = float(x["val"])
+        except Exception as e:  # 最新一季可能還沒有資料
+            log(f"  SEC 股數 {p} 抓不到：{str(e)[:100]}")
+        time.sleep(0.2)
     return out
+
+
+def yahoo_shares(t):
+    """回傳 (股數, 市值百萬美元)；抓不到或不是股票就回傳 None"""
+    if yf is None:
+        return None
+    try:
+        f = yf.Ticker(t).fast_info
+        if str(f["quoteType"]).upper() != "EQUITY":
+            return None
+        sh, px = float(f["shares"]), float(f["lastPrice"])
+        return (sh, sh * px / 1e6) if sh > 0 and px > 0 else None
+    except Exception:
+        return None
+
+
+def fetch_sec_universe(prev, yahoo_limit=150) -> pd.DataFrame:
+    """SEC 上市公司清單。舊公司沿用上一版的股數（ADR 與多股別較準），新公司才用 Yahoo、再來 SEC 補。"""
+    def get():
+        r = requests.get("https://www.sec.gov/files/company_tickers_exchange.json", headers=SEC_UA, timeout=60)
+        r.raise_for_status()
+        j = r.json()
+        return pd.DataFrame(j["data"], columns=j["fields"])
+    sec = _retry("SEC 清單", get)
+    sec["ticker"] = sec["ticker"].astype(str).str.upper().str.replace(".", "-", regex=False)
+    sec = sec[sec["ticker"].str.fullmatch(r"[A-Z]{1,5}(-[A-Z])?")].drop_duplicates("ticker")
+    if len(sec) < UNIV_MIN:
+        raise ValueError(f"SEC 清單只有 {len(sec)} 檔")
+    old = prev[prev["ticker"].isin(set(sec["ticker"]))][UNIV_COLS] if prev is not None else pd.DataFrame(columns=UNIV_COLS)
+    ex = sec["exchange"].fillna("").astype(str).str.upper()
+    fresh = sec[~sec["ticker"].isin(set(old["ticker"])) & ~ex.isin(["", "OTC"])
+                & ~sec["name"].astype(str).str.contains(_FUND)
+                & ~sec["ticker"].str.fullmatch(r"[A-Z]{4}[WRU]")]  # 權證、權利、單位
+    shares, multi = sec_shares(), sec["cik"].value_counts()
+    ask_yahoo = prev is not None  # 沒有上一版時全部都是新公司，逐檔問 Yahoo 太慢
+    rows, fails = [], 0
+    for n, x in enumerate(fresh.itertuples(index=False)):
+        got = None
+        if ask_yahoo and n < yahoo_limit and fails < 12:
+            got = yahoo_shares(x.ticker)
+            fails = 0 if got else fails + 1
+        if got is None and multi.get(x.cik, 0) == 1 and int(x.cik) in shares:  # 多股別分不出各自股數，不猜
+            got = (shares[int(x.cik)], np.nan)
+        sh, mc = got or (np.nan, np.nan)
+        rows.append({"ticker": x.ticker, "name": clean_name(x.name), "sector": "", "industry": "",
+                     "shares": sh, "mcap_now": mc})
+    new = pd.DataFrame(rows, columns=UNIV_COLS)
+    log(f"  SEC 清單：沿用 {len(old)} 檔，新公司 {len(new)} 檔（{n_shares(new)} 檔有股數）")
+    return new if not len(old) else old if not len(new) else pd.concat([old, new], ignore_index=True)
+
+
+def fetch_wikipedia_universe() -> pd.DataFrame:
+    """最後手段：S&P 500 + Nasdaq-100。沒有股數，分不出中型股，所以不寫入快取，健康檢查也會報錯。"""
+    rows = []
+    for url, col in [("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
+                     ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker")]:
+        r = requests.get(url, headers=UA, timeout=60)
+        r.raise_for_status()
+        for t in pd.read_html(StringIO(r.text)):
+            if col in t.columns:
+                name_col = "Security" if "Security" in t.columns else "Company"
+                sec_col = next((c for c in t.columns if "Sector" in str(c)), None)
+                for _, x in t.iterrows():
+                    rows.append({"ticker": str(x[col]).replace(".", "-"), "name": x[name_col],
+                                 "sector": x[sec_col] if sec_col else "", "industry": "",
+                                 "shares": np.nan, "mcap_now": np.nan})
+                break
+    if not rows:
+        raise ValueError("Wikipedia 沒有可用的名單")
+    return pd.DataFrame(rows, columns=UNIV_COLS).drop_duplicates("ticker")
+
+
+def write_universe_status(data_dir: Path, u, used: str, errors: dict):
+    d = universe_date(u)
+    (data_dir / "universe_status.json").write_text(json.dumps({
+        "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "used": used,  # cache＝7 天內更新過；nasdaq、sec＝這次更新成功；previous＝都失敗，沿用上一版；wikipedia＝最後手段；none＝全部失敗
+        "asof": None if pd.isna(d) else f"{d:%Y-%m-%d}", "rows": 0 if u is None else len(u),
+        "with_shares": n_shares(u), "errors": errors}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def load_universe(data_dir: Path, refresh: bool) -> pd.DataFrame:
+    """三層來源：Nasdaq → SEC → 上一版；全部失敗才用 Wikipedia。沒過品質門檻的不採用，也不覆蓋舊檔。"""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cache = data_dir / "universe.csv"
+    prev = None
+    if cache.exists():
+        try:
+            prev = read_universe(cache)
+        except Exception as e:
+            log(f"⚠ 讀不到現有的股票池：{e}")
+        if prev is not None and universe_problem(prev):
+            log(f"⚠ 現有的股票池不合格，不使用：{universe_problem(prev)}")
+            prev = None
+    age = universe_age(prev)
+    if prev is not None and not refresh and age is not None and age < UNIV_FRESH_DAYS:
+        write_universe_status(data_dir, prev, "cache", {})
+        return prev
+
+    errors = {}
+    for key, name, fn in (("nasdaq", "Nasdaq 篩選器", fetch_nasdaq_universe),
+                          ("sec", "SEC 清單", lambda: fetch_sec_universe(prev))):
+        try:
+            out = fn()
+            bad = universe_problem(out, prev)
+            if bad:
+                raise ValueError("沒過品質門檻：" + bad)
+        except Exception as e:
+            errors[key] = str(e)[:200]
+            log(f"⚠ {name}不採用（{errors[key]}）")
+            continue
+        out = out.copy()
+        out["asof"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        out.to_csv(cache, index=False)
+        write_universe_status(data_dir, out, key, errors)
+        log(f"股票池：{name} {len(out)} 檔，{n_shares(out)} 檔有股數")
+        return out
+    if prev is None:
+        try:
+            out = fetch_wikipedia_universe()
+        except Exception as e:
+            errors["wikipedia"] = str(e)[:200]
+            write_universe_status(data_dir, None, "none", errors)
+            sys.exit("所有來源都抓不到股票池；這次不更新網站")
+        write_universe_status(data_dir, out, "wikipedia", errors)
+        log(f"⚠ 沒有任何合格的股票池，暫用 Wikipedia {len(out)} 檔（沒有股數，不會有中型股；不寫入快取）")
+        return out
+    write_universe_status(data_dir, prev, "previous", errors)
+    log(f"⚠ 沿用上一版股票池（{prev['asof'].iloc[0] if 'asof' in prev.columns else '日期不明'}，{len(prev)} 檔）")
+    return prev
+
+
+def health(args):
+    """健康檢查：有問題就以失敗結束，讓 GitHub 寄信通知。"""
+    data_dir = Path(args.out_dir) / "data"
+    bad = []
+    hist = load_history(data_dir / "movers_history.csv")
+    if len(hist):
+        day = hist["date"].max()
+        h = hist[hist["date"] == day]
+        for g, _, _ in args.group_list:
+            for side, label in (("up", "漲"), ("down", "跌")):
+                n = int(((h["group"] == g) & (h["side"] == side)).sum())
+                if n < GROUP_MIN:
+                    bad.append(f"{day} {g}{label}幅榜只有 {n} 檔（至少要 {GROUP_MIN}）")
+    else:
+        bad.append("沒有歷史資料")
+    try:
+        u = read_universe(data_dir / "universe.csv")
+    except Exception as e:
+        u = None
+        bad.append(f"讀不到股票池：{e}")
+    if u is not None:
+        if universe_problem(u):
+            bad.append("股票池壞掉：" + universe_problem(u))
+        age = universe_age(u)
+        if age is None or age > UNIV_STALE_DAYS:
+            bad.append("股票池沒有更新日期" if age is None else f"股票池已 {age} 天沒更新成功（上限 {UNIV_STALE_DAYS} 天）")
+    for b in bad:
+        print(f"::error title=us-movers 健康檢查::{b}", flush=True)
+    if bad:
+        sys.exit(1)
+    log("健康檢查通過")
 
 
 # ─────────────────────────── 股價 ───────────────────────────
@@ -1011,8 +1221,18 @@ def merge_from(args):
         prof = pd.concat([load_profiles(data_dir / "profiles.csv"), load_profiles(src / "profiles.csv")])
         prof.drop_duplicates("ticker", keep="first").to_csv(data_dir / "profiles.csv", index=False, encoding="utf-8-sig")
     hist = apply_manual_events(hist, data_dir / "events_manual.csv")
+    # 股票池：這次更新成功的合格新版要留下來，不能被遠端舊版蓋掉
     uc = data_dir / "universe.csv"
-    hist = apply_categories(hist, data_dir, pd.read_csv(uc) if uc.exists() else None)
+    if (src / "universe.csv").exists():
+        ours_u = read_universe(src / "universe.csv")
+        remote_u = read_universe(uc) if uc.exists() else None
+        newer = (remote_u is None or bool(universe_problem(remote_u)) or pd.isna(universe_date(remote_u))
+                 or universe_date(ours_u) >= universe_date(remote_u))
+        if not universe_problem(ours_u) and newer:
+            ours_u.to_csv(uc, index=False)
+            if (src / "universe_status.json").exists():
+                (data_dir / "universe_status.json").write_bytes((src / "universe_status.json").read_bytes())
+    hist = apply_categories(hist, data_dir, read_universe(uc) if uc.exists() else None)
     hist.to_csv(hist_path, index=False, encoding="utf-8-sig")
     (data_dir / "last_run.json").write_text(json.dumps({"dates": dates}), encoding="utf-8")
     build_outputs(hist, out_dir, Path(args.site_dir), [g for g, _, _ in args.group_list])
@@ -1048,6 +1268,7 @@ def main():
     ap.add_argument("--site-dir", default="site", help="網站版輸出資料夾（部署到 GitHub/GitLab Pages）")
     ap.add_argument("--merge-from", default="", help="（CI 用）把這次執行的結果合併進遠端最新的歷史資料，避免推送衝突")
     ap.add_argument("--rebuild", action="store_true", help="不抓資料，只用現有歷史重建網站與 dashboard")
+    ap.add_argument("--health", action="store_true", help="（CI 用）檢查最新資料與股票池，有問題就以失敗結束")
     args = ap.parse_args()
     args.group_list = []
     for part in args.groups.split(","):
@@ -1057,6 +1278,8 @@ def main():
     min_mcap = min(lo for _, lo, _ in args.group_list)
     global NEWS_DELAY
     NEWS_DELAY = args.news_delay
+    if args.health:
+        return health(args)
     if args.merge_from:
         return merge_from(args)
     if args.rebuild:
@@ -1064,7 +1287,7 @@ def main():
         hist_path = out_dir / "data" / "movers_history.csv"
         hist = apply_manual_events(load_history(hist_path), out_dir / "data" / "events_manual.csv")
         uc = out_dir / "data" / "universe.csv"
-        hist = apply_categories(hist, out_dir / "data", pd.read_csv(uc) if uc.exists() else None)
+        hist = apply_categories(hist, out_dir / "data", read_universe(uc) if uc.exists() else None)
         hist.to_csv(hist_path, index=False, encoding="utf-8-sig")
         build_outputs(hist, out_dir, Path(args.site_dir), [g for g, _, _ in args.group_list])
         return log(f"已重建 dashboard.html 與 {args.site_dir}/")
@@ -1087,7 +1310,7 @@ def main():
     univ = load_universe(data_dir, args.refresh_universe)
     cand = univ
     if univ["mcap_now"].notna().any():  # 先粗篩，保留現在市值在門檻 1/3 以上者（回溯時當年可能更大）
-        cand = univ[univ["mcap_now"] >= min_mcap / 3]
+        cand = univ[(univ["mcap_now"] >= min_mcap / 3) | (univ["mcap_now"].isna() & (univ["shares"] > 0))]
     tickers = sorted(set(cand["ticker"])) + [BENCH]
     dl_start = (start if start is not None else today) - timedelta(days=420)
     dl_end = (end if end is not None else today) + timedelta(days=1)

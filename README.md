@@ -13,6 +13,12 @@
 | .github/workflows/daily.yml | GitHub 自動排程 + Pages 部署 |
 | .gitlab-ci.yml | GitLab 自動排程 + Pages 部署 |
 
+## 股票池與健康檢查
+- 來源依序：Nasdaq 篩選器 → SEC 上市公司清單 → 沿用上一版（完全沒有可用的才用 Wikipedia，且不寫入快取）
+- 新股票池至少 3,000 檔、3,000 檔有股數，且有股數的檔數不能比上一版少超過 30%，否則不採用、不覆蓋
+- 每次狀態寫在 data/universe_status.json
+- GitHub 的 health 工作：最新一天任一榜少於 5 檔、股票池不合格，或超過 21 天沒更新成功就會失敗（寄信通知）
+
 ## 本機使用
     pip install -r requirements.txt
     python us_movers.py                                      # 最近一個已收盤交易日
